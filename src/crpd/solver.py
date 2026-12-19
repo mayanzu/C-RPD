@@ -166,7 +166,7 @@ def solve_single_user(
     r_scale = np.broadcast_to(np.asarray(rate_scale, dtype=np.float64), bits.shape)
 
     b_minus = np.maximum(est_j - m_j, 0.0)
-    static_j = cfg.static_power_w * cfg.deadline_s
+    static_j = cfg.startup_energy_j
     dyn_budget = np.where(b_minus >= static_j, b_minus - static_j, 0.0)
 
     a, b, l_cap, u_cap, rate_w = service_limits(
@@ -181,7 +181,7 @@ def solve_single_user(
         remote_cand = np.minimum(bits, np.minimum(u_cap, dyn_budget / b))
         w = np.broadcast_to(np.asarray(weight, dtype=np.float64), bits.shape)
         upload = remote_cand / rate_w
-        bs_extra = cfg.bs_power_w * np.maximum(upload - cfg.charge_window_s, 0.0) + cfg.edge_j_per_bit * remote_cand
+        bs_extra = cfg.bs_power_w * np.maximum(np.minimum(upload, cfg.active_wpt_max_s) - cfg.charge_window_s, 0.0) + cfg.edge_j_per_bit * remote_cand
         dev_diff = b * remote_cand - a * (local_cand**3)
         scale = np.maximum(1.0, w)
         dw = np.divide(w, scale, out=np.ones_like(w), where=np.isfinite(w))
@@ -233,6 +233,18 @@ def solve_single_user(
                     lo = np.where(feas, mid, lo)
                     hi = np.where(feas, hi, mid)
                 local[need_search] = lo
+
+            if objective == "weighted" and cfg.active_wpt_max_s < cfg.deadline_s:
+                # With a shorter illumination cap the RF objective is the lower
+                # envelope of the original cost and a constant RF plateau.
+                # The plateau minimizer x1 is between xm and the old optimum.
+                plateau = np.minimum(local, np.maximum(xm, x1))
+                def cost(x):
+                    y = target - x
+                    active = np.minimum(cfg.active_wpt_max_s, np.maximum(cfg.charge_window_s, y / rate_w))
+                    return (cfg.edge_j_per_bit * y + cfg.bs_power_w * active
+                            + w * (a * x**3 + b * y))
+                local = np.where((w > 0) & (cost(plateau) < cost(local)), plateau, local)
         else:
             raise ValueError(f"Unknown objective: {objective}")
         remote = np.maximum(target - local, 0.0)
@@ -312,6 +324,7 @@ def solve_cell_coupled(
     total_server_hz: float | None = None,
     dual_iters: int = 4,
     optimize_tx_power: bool = False,
+    binary_only: bool = False,
 ) -> Allocation:
     """Theorem 1 multi-user coupled solver within one cell sharing (W_tot, F_tot).
 
@@ -337,7 +350,7 @@ def solve_cell_coupled(
     est_arr = np.asarray(observed_battery_j, dtype=np.float64)
     m_arr = np.broadcast_to(np.asarray(margin_j, dtype=np.float64), bits.shape)
     r_arr = np.broadcast_to(np.asarray(rate_scale, dtype=np.float64), bits.shape)
-    static_j = cfg.static_power_w * cfg.deadline_s
+    static_j = cfg.startup_energy_j
     dyn_budget = np.maximum(np.maximum(est_arr - m_arr, 0.0) - static_j, 0.0)
 
     def _run_coupled(p_vec: np.ndarray) -> Allocation:
@@ -346,7 +359,7 @@ def solve_cell_coupled(
             srv = np.array([f_tot], dtype=np.float64)
             return solve_single_user(
                 cfg, bits, est_arr, p_vec, ch_arr,
-                margin_j=m_arr, objective="weighted", weight=energy_w,
+                margin_j=m_arr, objective="binary" if binary_only else "weighted", weight=energy_w,
                 bandwidth_hz=bw, server_hz=srv, rate_scale=r_arr,
             )
 
@@ -371,7 +384,7 @@ def solve_cell_coupled(
 
         alloc = solve_single_user(
             cfg, bits, est_arr, p_vec, ch_arr,
-            margin_j=m_arr, objective="weighted", weight=energy_w,
+            margin_j=m_arr, objective="binary" if binary_only else "weighted", weight=energy_w,
             bandwidth_hz=bw, server_hz=srv, rate_scale=r_arr,
         )
         if bw_shares is None and cpu_shares is None and dual_iters > 0:
@@ -422,7 +435,7 @@ def solve_cell_coupled(
 
                 alloc = solve_single_user(
                     cfg, bits, est_arr, p_vec, ch_arr,
-                    margin_j=m_arr, objective="weighted", weight=energy_w,
+                    margin_j=m_arr, objective="binary" if binary_only else "weighted", weight=energy_w,
                     bandwidth_hz=bw, server_hz=srv, rate_scale=r_arr,
                 )
                 obj_val = float(np.sum(thru_w * alloc.admitted_bits))

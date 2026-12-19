@@ -9,6 +9,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from experiments import run_suite as r
 from crpd.solver import uplink_rate
+from crpd.provenance import scenario
 
 class SegmentedEnv(r.MultiCellWPTMECEnv):
     """Constant gain per slot. Integrate through radio starts and completions."""
@@ -17,9 +18,9 @@ class SegmentedEnv(r.MultiCellWPTMECEnv):
         assert self.sim_cfg.workload_mode=='bit_divisible'
         data=[]
         for c,d in enumerate(decisions):
-            start=np.clip(d.precharge_s,0,.25*cfg.precharge_max_s) if self.wpt_targets[c]>=0 else 0.
+            start=np.clip(d.precharge_s,0,cfg.precharge_max_s) if self.wpt_targets[c]>=0 else 0.
             for j,u in enumerate(d.user_ids):
-                e=self.battery[u]-cfg.static_power_w*cfg.deadline_s
+                e=self.battery[u]-cfg.startup_energy_j
                 y=d.remote_bits[j]
                 if e<=0 or y<=1e-9:
                     continue
@@ -71,6 +72,7 @@ class SegmentedEnv(r.MultiCellWPTMECEnv):
         np.testing.assert_allclose(actual,q,atol=1e-10,rtol=1e-9)
         return dict(zip(uid,avg))
 
+
 def update_feedback(fb, attempted, impute):
     # Zero-lag experiments only. A failed start has no measured residual.
     rate=fb['rate_overestimates']
@@ -84,11 +86,8 @@ def update_feedback(fb, attempted, impute):
 def run(args):
     suite,name,j,mode=args
     torch.set_num_threads(1)
-    cfg=r.PhysicalConfig(static_power_w=.002)
-    sim=(r.SimConfig(slots=1000,arrival_rate=.025,drift_mode='step',rate_error_bound=.15,seed=200+j)
-         if suite==2 else r.SimConfig(slots=300,arrival_source='shanghai_csv',topology_source='shanghai_csv',
-             drift_mode='step',rate_error_bound=.15,reuse_overlap=.65,trace_split='test',seed=400+j))
-    chan=r.ChannelConfig(model='3gpp_inf_sl' if suite==2 else '3gpp_inf_dl')
+    case = scenario(suite, j)
+    cfg, chan, sim = case["phys"], case["chan"], case["sim"]
     aci=(r.ACIConfig(gamma_battery=.01,gamma_rate=.01,single_gamma=True)
          if name=='SingleACI-0.01' else r.ACIConfig())
     ctrl=(r.CRPDGNNController(cfg,aci,sim.users,fast_prior=True,zero_residual=True,
@@ -123,11 +122,13 @@ def run(args):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
-    parser.add_argument('--out',type=Path,default=ROOT/'results')
+    parser.add_argument('--out',type=Path,default=None)
     parser.add_argument('--workers',type=int,default=4)
-    args=parser.parse_args()
+    from crpd.provenance import auxiliary
+    args, seeds, manifest, filename = auxiliary(parser, __file__, csv_path=False)
     jobs=[(s,n,j,m) for s in (2,4) for n in ['C-RPD-Opt','SingleACI-0.01' if s==2 else 'C-RPD-FastPrior']
-          for m in ['original','impute','segmented'] for j in range(10)]
+          for m in ['original','impute','segmented'] for j in seeds]
+    manifest.plan(filename, len(jobs), cases=jobs)
     with ProcessPoolExecutor(args.workers) as pool:
         results=[]
         for i,row in enumerate(pool.map(run,jobs)):
@@ -137,4 +138,4 @@ if __name__=='__main__':
     out=pd.DataFrame(results)
     args.out.mkdir(parents=True,exist_ok=True)
     out.to_csv(args.out/'feedback_sensitivity.csv',index=False)
-
+    manifest.finish()

@@ -1,4 +1,4 @@
-"""Unit and integration tests for hardening upgrades: Lagrangian dual, delayed OCV, and SINR-coupled GNN."""
+"""Unit and integration tests for C-RPD hardening upgrades: Lagrangian dual, delayed OCV, and SINR-coupled GNN."""
 
 import numpy as np
 
@@ -142,7 +142,7 @@ def test_separated_energy_and_throughput_weights_and_utility() -> None:
 
 
 def test_fast_prior_and_shielded_mappo_and_bat_only() -> None:
-    """Verify ablation controllers: C-RPD-FastPrior, MAPPO-GAT-Safe, and C-RPD-BatOnly."""
+    """Verify new C-RPD ablations: C-RPD-FastPrior, MAPPO-GAT-Safe, and C-RPD-BatOnly."""
     phys = PhysicalConfig(static_power_w=0.002)
     chan = ChannelConfig(model="3gpp_inf_sl")
     sim = SimConfig(cells=2, users=16, slots=20, arrival_rate=0.15, seed=77)

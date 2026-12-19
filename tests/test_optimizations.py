@@ -42,7 +42,7 @@ def test_closed_form_tx_power_reduces_energy_zero_violation():
 
     def dev_energy(al):
         r = uplink_rate(al.bandwidth_hz, al.tx_power_w, ch, cfg.noise_w, bandwidth_total_hz=cfg.bandwidth_hz)
-        return cfg.capacitance * cfg.cycles_per_bit * al.local_bits * (al.frequency_hz**2) + (al.tx_power_w / r) * al.remote_bits + cfg.static_power_w * cfg.deadline_s
+        return cfg.capacitance * cfg.cycles_per_bit * al.local_bits * (al.frequency_hz**2) + (al.tx_power_w / r) * al.remote_bits + cfg.startup_energy_j
 
     e_mid = dev_energy(al_mid)
     e_opt = dev_energy(al_opt)
@@ -68,11 +68,12 @@ def test_ew_aci_fast_step_drift_recovery():
 
 
 def test_gated_precharge_high_eta_tot():
+    """Historical Fixed-Share performance gate. See also the symmetric snapshot."""
     phys = PhysicalConfig(static_power_w=0.002)
     chan = ChannelConfig(model="3gpp_inf_sl")
     sim = SimConfig(cells=4, users=40, slots=90, arrival_rate=0.08, drift_mode="stationary", rate_error_bound=0.05, seed=7)
 
-    m_opt = _run(CRPDOptController(phys, ACIConfig(alpha_battery=0.01, alpha_rate=0.01), sim.users), phys, chan, sim)
+    m_opt = _run(CRPDOptController(phys, ACIConfig.original_fixed_share(alpha_battery=0.01, alpha_rate=0.01), sim.users), phys, chan, sim)
     assert m_opt["eta_tot_kbit_per_j"] > 150.0
     assert m_opt["work_pct"] > 35.0
 
@@ -161,3 +162,19 @@ def test_fair_chassis_e2_dtaci_vs_wdro_and_ekf():
     assert m_opt["battery_viol_pct"] <= 3.5
     assert m_opt["battery_viol_pct"] < 0.20 * m_ekf["battery_viol_pct"]
     assert m_opt["battery_viol_pct"] < 0.15 * m_stat["battery_viol_pct"]
+
+
+def test_symmetric_short_stationary_snapshot():
+    """Numerical drift sentinel, not a claim that historical performance gates hold."""
+    phys = PhysicalConfig(static_power_w=.002)
+    for users, slots, seed, expected in [
+        (32, 50, 11, (48.758363609, 173.53269885, 100/90, 200/90)),
+        (40, 90, 7, (36.93797542, 133.19062741, 0., 100/94)),
+    ]:
+        sim = SimConfig(cells=4, users=users, slots=slots, arrival_rate=.08,
+                        drift_mode="stationary", rate_error_bound=.05, seed=seed)
+        chan = ChannelConfig(model="3gpp_inf_sl", rayleigh_fading=False) if users == 32 else ChannelConfig(model="3gpp_inf_sl")
+        aci = ACIConfig(init_rate_margin_frac=.05) if users == 32 else ACIConfig()
+        m = _run(CRPDOptController(phys, aci, users), phys, chan, sim)
+        keys = ["work_pct", "eta_tot_kbit_per_j", "battery_viol_pct", "deadline_viol_pct"]
+        np.testing.assert_allclose([m[k] for k in keys], expected, rtol=1e-7)

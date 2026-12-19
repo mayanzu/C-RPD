@@ -7,12 +7,13 @@ from crpd.gnn_marl import CRPDGNNController
 
 
 def test_crpd_opt_zero_violation_stationary():
+    """Historical Fixed-Share performance gate. See also the symmetric snapshot."""
     phys = PhysicalConfig(static_power_w=0.002)
     chan = ChannelConfig(model="3gpp_inf_sl", rayleigh_fading=False)
     sim = SimConfig(cells=4, users=32, slots=50, arrival_rate=0.08, drift_mode="stationary", rate_error_bound=0.05, seed=11)
     env = MultiCellWPTMECEnv(phys, chan, sim)
     obs = env.reset()
-    ctrl = CRPDOptController(phys, ACIConfig(init_battery_margin_j=5e-6, init_rate_margin_frac=0.05), sim.users)
+    ctrl = CRPDOptController(phys, ACIConfig.original_fixed_share(init_battery_margin_j=5e-6, init_rate_margin_frac=0.05), sim.users)
     done = False
     while not done:
         dec = ctrl.act(obs)

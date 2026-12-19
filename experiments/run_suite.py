@@ -1,8 +1,9 @@
-"""Full parallelized E1-E6 experiment suite runner for C-RPD (pure simulation)."""
+"""Full parallelized E1-E6 experiment suite runner for C-RPD (pure-CPU simulation)."""
 
 from __future__ import annotations
 
 import argparse
+import subprocess
 import json
 import os
 import hashlib
@@ -43,6 +44,8 @@ from crpd.gnn_marl import (
     UnshieldedGATMAPPOController,
 )
 from crpd.traces import get_trace_provenance
+from crpd.provenance import Run, PILOT_INDEX, default_folder
+from crpd import timing
 
 
 def bootstrap_ci(values: np.ndarray, n_boot: int = 5000, seed: int = 0) -> tuple[float, float, float]:
@@ -186,9 +189,14 @@ def evaluate_policy(
     record_curve: bool = False,
     drop_unadmitted: bool = True,
     discrete_split: bool = False,
+    frames: list | None = None,
+    warmup: int = 0,
 ) -> dict[str, float]:
     torch.manual_seed(sim.seed)
-    aci_cfg = ACIConfig() if aci is None else aci
+    aci_cfg = (ACIConfig.original_fixed_share() if chan.legacy_inf_clutter else ACIConfig()) if aci is None else aci
+    if policy_name == "C-RPD-Opt-FixedShare":
+        aci_cfg = ACIConfig.original_fixed_share()
+
     ep_slots = sim.slots if train_slots is None else int(train_slots)
     split_mod = sim.split_model if discrete_split else None
 
@@ -216,11 +224,11 @@ def evaluate_policy(
             ctrl.reset_superframe()
         elif isinstance(ctrl, ShieldedGATMAPPOController):
             ctrl.aci = DualChannelACI(sim.users, aci_cfg, per_user=False)
-    elif policy_name == "C-RPD-Opt":
+    elif policy_name in ("C-RPD-Opt", "C-RPD-Opt-Binary", "C-RPD-Opt-FixedShare"):
         ctrl = CRPDOptController(
             phys, aci_cfg, sim.users,
             delay_slots=sim.feedback_delay_slots, noise_std_j=sim.feedback_noise_std_j,
-            discrete_split_model=split_mod,
+            discrete_split_model=split_mod, binary_only=policy_name == "C-RPD-Opt-Binary",
         )
     elif policy_name == "C-RPD-Opt-Rand":
         ctrl = CRPDOptController(
@@ -362,6 +370,8 @@ def evaluate_policy(
         ctrl.observe_feedback(fb)
         t3 = time.perf_counter()
         step_times_ms.append(((t1 - t0) + (t3 - t2)) * 1000.0)
+        if frames is not None and len(step_times_ms) > warmup:
+            frames.append(dict(slot=len(step_times_ms) - 1, **timing.frame(ctrl, step_times_ms[-1])))
         if isinstance(ctrl, CRPDGNNController):
             gat_times_ms.append(float(ctrl.last_gat_ms))
             proj_times_ms.append(float(ctrl.last_local_proj_ms))
@@ -436,7 +446,11 @@ def _eval_job(job: dict) -> dict:
     return result
 
 
-def _eval_e5_seed(seed_idx: int, phys: PhysicalConfig, chan: ChannelConfig, aci_cfg: ACIConfig, train_ep: int) -> tuple[list[dict], list[dict]]:
+E5_SCALES = ((4, 50), (9, 200), (16, 500), (25, 1000))
+E5_POLICIES = ("C-RPD-Opt", "C-RPD-GNN", "C-RPD-FastPrior")
+
+
+def _train_e5(seed_idx: int, phys: PhysicalConfig, chan: ChannelConfig, aci_cfg: ACIConfig, train_ep: int) -> CRPDGNNController:
     """Train one C-RPD-GNN on 9 cells / 90 UEs and test zero-shot scale-up + superframe caching consistently."""
     torch.set_num_threads(1)
     train_sim = SimConfig(cells=9, users=90, slots=50, reuse_overlap=0.2, seed=500 + seed_idx)
@@ -447,9 +461,14 @@ def _eval_e5_seed(seed_idx: int, phys: PhysicalConfig, chan: ChannelConfig, aci_
 
     _train_with_viol_stats(gnn, make_train_env, train_ep, aci_cfg=aci_cfg, val_users=train_sim.users)
 
+    return gnn
+
+
+def _eval_e5_seed(seed_idx, phys, chan, aci_cfg, train_ep):
+    gnn = _train_e5(seed_idx, phys, chan, aci_cfg, train_ep)
     seed_rows: list[dict] = []
     sf_rows: list[dict] = []
-    for cells, users in ((4, 50), (9, 200), (16, 500), (25, 1000)):
+    for cells, users in E5_SCALES:
         sim_eval = SimConfig(cells=cells, users=users, slots=100, seed=550 + seed_idx)
         m_opt = evaluate_policy("C-RPD-Opt", phys, chan, sim_eval, aci=aci_cfg, train_episodes=0)
         seed_rows.append({"exp": "E5", "cells": cells, "users": users, "seed": seed_idx, "policy": "C-RPD-Opt", **m_opt})
@@ -464,6 +483,36 @@ def _eval_e5_seed(seed_idx: int, phys: PhysicalConfig, chan: ChannelConfig, aci_
                 m_sf = evaluate_policy("C-RPD-GNN", phys, chan, sim_eval, aci=aci_cfg, superframe_interval=n_sf, pretrained_ctrl=gnn)
                 sf_rows.append({"exp": "E5_SF", "cells": 25, "users": 1000, "superframe_interval": n_sf, "seed": seed_idx, **m_sf})
     return seed_rows, sf_rows
+
+
+def run_timing(run, args, phys, chan):
+    scales = [(c, u) for c, u in E5_SCALES if args.timing_users in (None, u)]
+    sample_count = args.timing_slots
+    cases = [dict(seed=s, cells=c, users=u, policy=p, superframe_interval=sf)
+             for s in run.data["seeds"] for c, u in scales for p in E5_POLICIES
+             for sf in ((1, 5, 10) if (p == "C-RPD-GNN" and u == 1000) else (1,))]
+    run.plan("e5_timing_frames.csv", len(cases) * sample_count, cases=cases,
+             warmup=args.warmup_slots, samples=sample_count, budget_ms=phys.frame_s * 1000,
+             simulation_seeds=[550 + s for s in run.data["seeds"]])
+    run.plan("e5_timing_summary.csv", len(cases))
+    rows = []
+    aci = ACIConfig()
+    for s in run.data["seeds"]:
+        gnn = _train_e5(s, phys, chan, aci, max(20, args.train_episodes))
+        for case in cases:
+            if case["seed"] != s:
+                continue
+            sim = SimConfig(cells=case["cells"], users=case["users"],
+                            slots=args.warmup_slots + sample_count, seed=550 + s)
+            samples = []
+            evaluate_policy(case["policy"], phys, chan, sim, aci=aci, train_episodes=0,
+                            superframe_interval=case["superframe_interval"],
+                            pretrained_ctrl=gnn if case["policy"] == "C-RPD-GNN" else None,
+                            frames=samples, warmup=args.warmup_slots)
+            rows.extend({**case, **row} for row in samples)
+    frames = pd.DataFrame(rows)
+    frames.to_csv(run.folder / "e5_timing_frames.csv", index=False)
+    timing.summarize(frames, phys.frame_s * 1000).to_csv(run.folder / "e5_timing_summary.csv", index=False)
 
 
 def _log_trace_provenance(exp_id: str) -> None:
@@ -484,43 +533,65 @@ def _run_jobs(jobs: list[dict], workers: int) -> list[dict]:
     return results
 
 
-def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes: int = 20, workers: int = 6) -> pd.DataFrame:
-    phys_default = PhysicalConfig(static_power_w=0.002)
+def run_experiment_group(exp_id, run, phys_default, train_episodes=20, workers=6):
+    seeds = run.data["seeds"]
+    out_dir = run.folder
+
+    def channel(model="3gpp_inf_sl"):
+        return replace(run.data["config"]["channel"], model=model)
+
+    def dispatch(jobs, filename=None, n_workers=workers):
+        for job in jobs:
+            if job["policy_name"] == "C-RPD-Opt-FixedShare":
+                job["aci"] = ACIConfig.original_fixed_share()
+            if job["policy_name"] == "C-RPD-Opt-Rand":
+                # Preserve the original expert draws only for archival replays.
+                offset = 0 if job["chan"].legacy_inf_clutter else job["sim"].seed
+                job["aci"] = ACIConfig(randomized_selection=True, selection_seed=offset)
+        run.jobs(filename or f"{exp_id.lower()}_results.csv", jobs)
+        return _run_jobs(jobs, n_workers)
+
     t_start = time.perf_counter()
 
-    if exp_id == "E1":
+    if exp_id == "PILOT":
+        jobs = [dict(policy_name=pol, phys=phys_default, chan=channel(),
+                     sim=SimConfig(slots=50, seed=100 + s), fair_chassis=True, train_episodes=0,
+                     meta=dict(exp="PILOT", channel="3gpp_inf_sl", seed=s, policy=pol))
+                for s in seeds for pol in ("C-RPD-Opt", "C-RPD-Opt-Binary")]
+        rows = dispatch(jobs)
+    elif exp_id == "E1":
         jobs = []
-        policies = ["C-RPD-Opt", "StaticRPD", "StaticRPD-FIFO", "BinaryOFDMA", "NonRobustDPP"]
+        policies = ["C-RPD-Opt", "C-RPD-Opt-Binary", "StaticRPD", "StaticRPD-FIFO", "BinaryOFDMA", "NonRobustDPP"]
         for model in ("3gpp_inf_sl", "3gpp_inf_dl"):
-            for s in range(seeds):
+            for s in seeds:
                 for pol in policies:
                     jobs.append({
-                        "policy_name": pol, "phys": phys_default, "chan": ChannelConfig(model=model),
+                        "policy_name": pol, "phys": phys_default, "chan": channel(model=model),
                         "sim": SimConfig(slots=400, seed=100 + s),
                         "fair_chassis": True, "train_episodes": 0,
                         "meta": {"exp": "E1", "channel": model, "seed": s, "policy": pol},
                     })
-        rows = _run_jobs(jobs, workers)
+        rows = dispatch(jobs)
     elif exp_id == "E2":
         jobs = []
-        policies = ["C-RPD-Opt", "C-RPD-Opt-Rand", "WDRO-Cantelli", "EmpBernstein-DRO", "EmpBernstein-Exp", "EKF-RPD", "StaticRPD", "NonRobustDPP"]
+        policies = ["C-RPD-Opt", "C-RPD-Opt-FixedShare", "C-RPD-Opt-Rand", "WDRO-Cantelli", "EmpBernstein-DRO", "EmpBernstein-Exp", "EKF-RPD", "StaticRPD", "NonRobustDPP"]
         for drift in ("stationary", "step", "sinusoidal"):
-            for s in range(seeds):
+            for s in seeds:
                 for pol in policies:
                     jobs.append({
-                        "policy_name": pol, "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                        "policy_name": pol, "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                         "sim": SimConfig(slots=1000, arrival_rate=0.025, drift_mode=drift, rate_error_bound=0.15, seed=200 + s),
                         "fair_chassis": True, "train_episodes": 0,
                         "meta": {"exp": "E2", "drift_mode": drift, "seed": s, "policy": pol},
                     })
-        rows = _run_jobs(jobs, workers)
+        rows = dispatch(jobs)
     elif exp_id == "E3":
-        phys_dvfs = PhysicalConfig(static_power_w=0.002, discrete_dvfs_hz=(375e6, 750e6, 1.125e9, 1.5e9))
+        phys_dvfs = replace(phys_default, discrete_dvfs_hz=(375e6, 750e6, 1.125e9, 1.5e9))
         jobs = []
         for pol in ("C-RPD-Opt", "C-RPD-GNN", "C-RPD-GNN-Fast", "BinaryOFDMA-Fair", "SplitGreedy", "StaticRPD", "BinaryOFDMA"):
-            for s in range(seeds):
+            for s in seeds:
                 jobs.append({
-                    "policy_name": pol, "phys": phys_dvfs, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                    "policy_name": pol, "phys": phys_dvfs, "chan": channel(model="3gpp_inf_sl"),
                     "sim": SimConfig(
                         slots=300, workload_mode="split_inference",
                         arrival_source="alibaba_csv", topology_source="eua_csv", seed=300 + s,
@@ -529,7 +600,7 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
                     "drop_unadmitted": False, "discrete_split": True,
                     "meta": {"exp": "E3", "seed": s, "policy": pol},
                 })
-        rows = _run_jobs(jobs, workers)
+        rows = dispatch(jobs)
         _log_trace_provenance("E3")
     elif exp_id == "E4":
         jobs = []
@@ -539,9 +610,9 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
             "EmpBernstein-Exp", "MAPPO-GAT-Safe", "MAPPO-GAT-Clip", "MAPPO-GAT", "LyDROO", "PPO-Lagrangian", "StaticRPD",
         ):
             is_rl = pol in ("C-RPD-GNN-Fast", "MAPPO-GAT-Safe", "MAPPO-GAT-Clip", "MAPPO-GAT", "LyDROO", "PPO-Lagrangian")
-            for s in range(seeds):
+            for s in seeds:
                 jobs.append({
-                    "policy_name": pol, "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_dl"),
+                    "policy_name": pol, "phys": phys_default, "chan": channel(model="3gpp_inf_dl"),
                     "sim": SimConfig(
                         slots=300, arrival_source="shanghai_csv", topology_source="shanghai_csv",
                         drift_mode="step", rate_error_bound=0.15, reuse_overlap=0.65,
@@ -551,7 +622,9 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
                     "record_curve": is_rl,
                     "meta": {"exp": "E4", "seed": s, "policy": pol},
                 })
-        rows = _run_jobs(jobs, workers)
+        run.plan("e4_learning_curves.csv", sum(j["train_episodes"] for j in jobs if j["record_curve"]),
+                 episodes=rl_ep)
+        rows = dispatch(jobs)
         curve_rows: list[dict] = []
         for r in rows:
             c_list = r.pop("_train_curve", None)
@@ -565,11 +638,15 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
         _log_trace_provenance("E4")
     elif exp_id == "E5":
         aci_cfg = ACIConfig()
-        chan = ChannelConfig(model="3gpp_inf_sl")
-        # Always run E5 single-threaded sequentially so step_time_mean/p99_ms reflect uncontended runtime.
+        chan = channel(model="3gpp_inf_sl")
+        # Short performance evaluations only. Use E5_TIMING for latency claims.
+        run.plan("e5_results.csv", len(seeds) * len(E5_SCALES) * len(E5_POLICIES),
+                 scales=E5_SCALES, policies=E5_POLICIES, slots=100,
+                 simulation_seeds=[550 + s for s in seeds])
+        run.plan("e5_superframe.csv", len(seeds) * 3, intervals=[1, 5, 10])
         rows = []
         sf_rows_all = []
-        for s in range(seeds):
+        for s in seeds:
             sr, sfr = _eval_e5_seed(s, phys_default, chan, aci_cfg, max(train_episodes, 20))
             rows.extend(sr)
             sf_rows_all.extend(sfr)
@@ -582,9 +659,9 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
         jobs = []
         base_sim_kw = dict(slots=400, drift_mode="step", rate_error_bound=0.15)
         for pol in ("C-RPD-Opt", "C-RPD-BatOnly", "C-RPD-NoPowerOpt", "C-RPD-NoPrecharge"):
-            for s in range(seeds):
+            for s in seeds:
                 jobs.append({
-                    "policy_name": pol, "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                    "policy_name": pol, "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                     "sim": SimConfig(**base_sim_kw, seed=600 + s),
                     "train_episodes": 0,
                     "meta": {"exp": "E6", "ablation": pol, "gamma": "dtaci", "seed": s, "policy": pol},
@@ -599,9 +676,9 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
             ("C-RPD-DelayedOCV-Buf", 3, 0, 1e-6, 2.5e-6, False),
             ("C-RPD-DelayedOCV-Adap", 3, 0, 1e-6, 0.0, True),
         ):
-            for s in range(seeds):
+            for s in seeds:
                 jobs.append({
-                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                     "sim": SimConfig(
                         **base_sim_kw,
                         feedback_delay_slots=delay_b,
@@ -615,46 +692,46 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
                 })
         # Single-gamma sweep (no duplicate 0.05 row, fixing AUD-08)
         for gamma in (0.01, 0.05, 0.15):
-            for s in range(seeds):
+            for s in seeds:
                 jobs.append({
-                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                     "sim": SimConfig(**base_sim_kw, seed=600 + s),
                     "aci": ACIConfig(gamma_battery=gamma, gamma_rate=gamma, single_gamma=True),
                     "train_episodes": 0,
                     "meta": {"exp": "E6", "ablation": f"single_gamma_{gamma}", "gamma": gamma, "seed": s, "policy": "C-RPD-SingleACI"},
                 })
         # Run E6 single-worker to avoid CPU timing contention (AUD-13)
-        rows = _run_jobs(jobs, workers=1)
+        rows = dispatch(jobs, n_workers=1)
     elif exp_id == "ROBUST":
         out_dir.mkdir(parents=True, exist_ok=True)
         # 1. P2110B -12 dBm hardware cutoff check (10 seeds, InF-SL & InF-DL)
         jobs_p = []
         for ch in ("3gpp_inf_sl", "3gpp_inf_dl"):
             for enf in (False, True):
-                phys_c = PhysicalConfig(static_power_w=0.002, enforce_rx_sensitivity=enf)
-                for s in range(seeds):
+                phys_c = replace(phys_default, enforce_rx_sensitivity=enf)
+                for s in seeds:
                     jobs_p.append({
-                        "policy_name": "C-RPD-Opt", "phys": phys_c, "chan": ChannelConfig(model=ch),
+                        "policy_name": "C-RPD-Opt", "phys": phys_c, "chan": channel(model=ch),
                         "sim": SimConfig(slots=400, seed=100 + s),
                         "fair_chassis": True, "train_episodes": 0,
                         "meta": {"exp": "P2110B", "channel": ch, "enforce_cutoff": enf, "seed": s, "policy": "C-RPD-Opt"},
                     })
-        p_rows = _run_jobs(jobs_p, workers)
+        p_rows = dispatch(jobs_p, "p2110b_cutoff_results.csv")
         pd.DataFrame(p_rows).to_csv(out_dir / "p2110b_cutoff_results.csv", index=False)
         print(f"[P2110B] wrote {len(p_rows)} rows -> {out_dir / 'p2110b_cutoff_results.csv'}")
 
         # 2. delta_max sensitivity (35, 75, 150 uJ) under E2 Step Drift
         jobs_d = []
         for cap in (35e-6, 75e-6, 150e-6):
-            for s in range(seeds):
+            for s in seeds:
                 jobs_d.append({
-                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                     "sim": SimConfig(slots=1000, arrival_rate=0.025, drift_mode="step", rate_error_bound=0.15, seed=200 + s),
                     "aci": ACIConfig(battery_domain_cap_j=cap),
                     "fair_chassis": True, "train_episodes": 0,
                     "meta": {"exp": "DELTA_CAP", "cap_uj": cap * 1e6, "seed": s, "policy": "C-RPD-Opt"},
                 })
-        d_rows = _run_jobs(jobs_d, workers)
+        d_rows = dispatch(jobs_d, "delta_max_sensitivity.csv")
         pd.DataFrame(d_rows).to_csv(out_dir / "delta_max_sensitivity.csv", index=False)
         print(f"[DELTA_CAP] wrote {len(d_rows)} rows -> {out_dir / 'delta_max_sensitivity.csv'}")
 
@@ -662,14 +739,14 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
         jobs_lh = []
         for arr in (0.08, 0.025):
             for pol in ("C-RPD-Opt", "C-RPD-NoPrecharge"):
-                for s in range(seeds):
+                for s in seeds:
                     jobs_lh.append({
-                        "policy_name": pol, "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                        "policy_name": pol, "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                         "sim": SimConfig(slots=2500, arrival_rate=arr, drift_mode="step", rate_error_bound=0.15, seed=600 + s),
                         "fair_chassis": True, "train_episodes": 0,
                         "meta": {"exp": "LONG_HORIZON", "arrival_rate": arr, "seed": s, "policy": pol},
                     })
-        lh_rows = _run_jobs(jobs_lh, workers)
+        lh_rows = dispatch(jobs_lh, "long_horizon_precharge.csv")
         pd.DataFrame(lh_rows).to_csv(out_dir / "long_horizon_precharge.csv", index=False)
         print(f"[LONG_HORIZON] wrote {len(lh_rows)} rows -> {out_dir / 'long_horizon_precharge.csv'}")
 
@@ -678,45 +755,45 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
         for drop_unad in (True, False):
             for drift in ("stationary", "step"):
                 for pol in ("C-RPD-Opt", "WDRO-Cantelli", "EmpBernstein-DRO", "EmpBernstein-Exp", "StaticRPD"):
-                    for s in range(seeds):
+                    for s in seeds:
                         jobs_low.append({
-                            "policy_name": pol, "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                            "policy_name": pol, "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                             "sim": SimConfig(slots=1000, arrival_rate=0.004, drift_mode=drift, rate_error_bound=0.15, seed=800 + s),
                             "fair_chassis": True, "train_episodes": 0, "drop_unadmitted": drop_unad,
                             "meta": {"exp": "LOW_LOAD", "drop_unadmitted": drop_unad, "drift_mode": drift, "seed": s, "policy": pol},
                         })
-        low_rows = _run_jobs(jobs_low, workers)
+        low_rows = dispatch(jobs_low, "low_load_stability.csv")
         pd.DataFrame(low_rows).to_csv(out_dir / "low_load_stability.csv", index=False)
         print(f"[LOW_LOAD] wrote {len(low_rows)} rows -> {out_dir / 'low_load_stability.csv'}")
 
         # 5. Initial battery sensitivity on E2 Step Drift (10-150 uJ vs 500-1500 uJ)
         jobs_bi = []
         for b_tag, b_lo, b_hi in (("10_150uJ", 10e-6, 150e-6), ("500_1500uJ", 500e-6, 1500e-6)):
-            phys_b = PhysicalConfig(static_power_w=0.002, battery_initial_min_j=b_lo, battery_initial_max_j=b_hi)
+            phys_b = replace(phys_default, battery_initial_min_j=b_lo, battery_initial_max_j=b_hi)
             for pol in ("C-RPD-Opt", "WDRO-Cantelli", "EmpBernstein-DRO", "EmpBernstein-Exp"):
-                for s in range(seeds):
+                for s in seeds:
                     jobs_bi.append({
-                        "policy_name": pol, "phys": phys_b, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                        "policy_name": pol, "phys": phys_b, "chan": channel(model="3gpp_inf_sl"),
                         "sim": SimConfig(slots=1000, arrival_rate=0.025, drift_mode="step", rate_error_bound=0.15, seed=200 + s),
                         "fair_chassis": True, "train_episodes": 0,
                         "meta": {"exp": "B_INIT_SENS", "b_init": b_tag, "seed": s, "policy": pol},
                     })
-        bi_rows = _run_jobs(jobs_bi, workers)
+        bi_rows = dispatch(jobs_bi, "b_init_sensitivity.csv")
         pd.DataFrame(bi_rows).to_csv(out_dir / "b_init_sensitivity.csv", index=False)
         print(f"[B_INIT_SENS] wrote {len(bi_rows)} rows -> {out_dir / 'b_init_sensitivity.csv'}")
 
         # 6. E2 Step-Drift single-gamma comparison (0.01, 0.05, 0.15 vs DtACI)
         jobs_sg = []
         for gamma in (0.01, 0.05, 0.15):
-            for s in range(seeds):
+            for s in seeds:
                 jobs_sg.append({
-                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": ChannelConfig(model="3gpp_inf_sl"),
+                    "policy_name": "C-RPD-Opt", "phys": phys_default, "chan": channel(model="3gpp_inf_sl"),
                     "sim": SimConfig(slots=1000, arrival_rate=0.025, drift_mode="step", rate_error_bound=0.15, seed=200 + s),
                     "aci": ACIConfig(gamma_battery=gamma, gamma_rate=gamma, single_gamma=True),
                     "fair_chassis": True, "train_episodes": 0,
                     "meta": {"exp": "E2_SINGLE_GAMMA", "gamma": gamma, "seed": s, "policy": f"SingleACI-{gamma}"},
                 })
-        sg_rows = _run_jobs(jobs_sg, workers)
+        sg_rows = dispatch(jobs_sg, "e2_single_gamma.csv")
         pd.DataFrame(sg_rows).to_csv(out_dir / "e2_single_gamma.csv", index=False)
         print(f"[E2_SINGLE_GAMMA] wrote {len(sg_rows)} rows -> {out_dir / 'e2_single_gamma.csv'}")
         return pd.DataFrame(low_rows)
@@ -733,12 +810,53 @@ def run_experiment_group(exp_id: str, seeds: int, out_dir: Path, train_episodes:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run C-RPD pure-simulation experiment suite.")
-    parser.add_argument("--exp", default="E1", choices=["E1", "E2", "E3", "E4", "E5", "E6", "ROBUST", "all"])
-    parser.add_argument("--seeds", type=int, default=3)
+    parser.add_argument("--exp", default="E1", choices=["PILOT", "E5_TIMING", "E1", "E2", "E3", "E4", "E5", "E6", "ROBUST", "all"])
+    parser.add_argument("--seeds", type=int, default=1)
     parser.add_argument("--train-episodes", type=int, default=20)
     parser.add_argument("--workers", type=int, default=6)
-    parser.add_argument("--out", type=Path, default=ROOT / "results")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--seed-start", type=int, default=PILOT_INDEX)
+    parser.add_argument("--legacy-inf-clutter", action="store_true")
+    parser.add_argument("--deadline-s", type=float, default=0.002)
+    parser.add_argument("--startup-energy-j", type=float, default=4e-6)
+    parser.add_argument("--active-wpt-max-s", type=float, default=0.002)
+    parser.add_argument("--warmup-slots", type=int, default=100)
+    parser.add_argument("--timing-slots", type=int, default=1000)
+    parser.add_argument("--timing-users", type=int, choices=[u for _, u in E5_SCALES])
     args = parser.parse_args()
+    if args.exp in ("E3", "E4", "all"):
+        from crpd.provenance import require_inputs
+        require_inputs([3, 4] if args.exp == "all" else [int(args.exp[1])])
+    if args.exp in ("E5", "E6"):
+        args.workers = 1
+    if min(args.seeds, args.workers, args.timing_slots) < 1 or min(args.seed_start, args.warmup_slots) < 0:
+        parser.error("Invalid seed, worker or slot count")
+    if args.exp == "E5_TIMING":
+        if os.environ.get("CRPD_TIMING_PARENT") != str(os.getppid()):
+            env = dict(os.environ, CRPD_TIMING_PARENT=str(os.getpid()), OMP_NUM_THREADS="1",
+                       MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
+                       BLIS_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1")
+            subprocess.run([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                           env=env, check=True)
+            return
+        args.workers = 1
+        torch.set_num_interop_threads(1)
+    torch.set_num_threads(1)
+    phys = PhysicalConfig(deadline_s=args.deadline_s, startup_energy_j=args.startup_energy_j,
+                          active_wpt_max_s=args.active_wpt_max_s)
+    chan = ChannelConfig(legacy_inf_clutter=args.legacy_inf_clutter)
+    seeds = range(args.seed_start, args.seed_start + args.seeds)
+    args.out = args.out or default_folder(args.exp.lower())
+    run = Run(args.out, args.exp, seeds, dict(arguments=vars(args)))
+    run.data["config"].update(physical=phys, channel=chan)
+    if args.exp in ("E5", "E5_TIMING", "all"):
+        run.data["config"]["e5_training"] = dict(cells=9, users=90, slots=50, episodes=max(20, args.train_episodes),
+            init_seeds=[500+s for s in seeds], episode_seeds=[list(range(100000+1000*s, 100000+1000*s+max(20, args.train_episodes))) for s in seeds])
+    if args.exp == "E5_TIMING":
+        run.data["runtime"]["parent_pid"] = os.getppid()
+        run_timing(run, args, phys, chan)
+        run.finish()
+        return
     if os.environ.get("CRPD_JOB_CACHE"):
         Path(os.environ["CRPD_JOB_CACHE"]).mkdir(parents=True, exist_ok=True)
         h = hashlib.sha256()
@@ -749,7 +867,8 @@ def main() -> None:
 
     exps = ["E1", "E2", "E3", "E4", "E5", "E6"] if args.exp == "all" else [args.exp]
     for exp_id in exps:
-        run_experiment_group(exp_id, args.seeds, args.out, train_episodes=args.train_episodes, workers=args.workers)
+        run_experiment_group(exp_id, run, phys, train_episodes=args.train_episodes, workers=args.workers)
+    run.finish()
 
 
 if __name__ == "__main__":

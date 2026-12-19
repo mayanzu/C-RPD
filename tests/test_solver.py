@@ -22,7 +22,7 @@ def test_single_user_zero_violation_and_discrete_dvfs():
         e_dev = (
             cfg.capacitance * cfg.cycles_per_bit * alloc.local_bits * (alloc.frequency_hz**2)
             + (tx / r) * alloc.remote_bits
-            + np.where(alloc.admitted_bits > 0, cfg.static_power_w * cfg.deadline_s, 0.0)
+            + np.where(alloc.admitted_bits > 0, cfg.startup_energy_j, 0.0)
         )
         t_loc = np.where(alloc.local_bits > 0, cfg.cycles_per_bit * alloc.local_bits / np.maximum(alloc.frequency_hz, 1.0), 0.0)
         t_rem = np.where(alloc.remote_bits > 0, alloc.remote_bits / r + cfg.cycles_per_bit * alloc.remote_bits / cfg.server_hz, 0.0)
@@ -51,7 +51,7 @@ def test_multiuser_coupled_resource_caps_and_zero_violation():
     e_dev = (
         cfg.capacitance * cfg.cycles_per_bit * alloc.local_bits * (alloc.frequency_hz**2)
         + (tx / r) * alloc.remote_bits
-        + cfg.static_power_w * cfg.deadline_s
+        + cfg.startup_energy_j
     )
     assert np.all(e_dev <= true_b + 1e-12)
 

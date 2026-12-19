@@ -39,7 +39,7 @@ def test_failed_offload_is_censored_and_creates_no_interference(joules):
     assert fb["rate_overestimates"][1]==pytest.approx(0.,abs=1e-14)
     assert env.offload_user_steps==2 and env.rate_labels==env.actual_tx_steps==1
     # At equality the MCU starts, spends exactly the static cost and cannot transmit.
-    static=env.phys_cfg.static_power_w*env.phys_cfg.deadline_s
+    static=env.phys_cfg.startup_energy_j
     assert env.battery_violations==1
     assert env.battery[0]==(joules if joules < static else 0.0)
     assert env.metrics()["censored_offload_steps"]==1
@@ -125,3 +125,15 @@ def test_warmup_keeps_the_clipping_correction():
         cal.update_batch(np.array([.2]),used_margins=q,used_expert_margins=q)
     assert cal.total_errors==2
     assert cal.pos_clip_remainder_sum[0]==pytest.approx(.039)
+
+
+@pytest.mark.parametrize("deadline,cap", [(.002, .002), (.005, .002), (.005, .001)])
+def test_independent_deadline_and_active_wpt(deadline, cap):
+    from dataclasses import replace
+    env = fixture()
+    env.phys_cfg = replace(env.phys_cfg, deadline_s=deadline, active_wpt_max_s=cap)
+    env.step([action(0, y=4000., pulse=.009)])
+    assert env.deadline_violations == int(deadline == .002)
+    assert env.last_rf_active_s[0] == pytest.approx(cap)
+    assert env.last_rf_total_s[0] == pytest.approx(env.phys_cfg.total_wpt_max_s)
+    assert env.battery[0] == pytest.approx(200e-6 - 4e-6 - .01 * .004)

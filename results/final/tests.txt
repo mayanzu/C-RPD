@@ -1,0 +1,2 @@
+Historical test results are archived with the full evidence package.
+For a current run from this repository root use python -B -m pytest -o addopts= -p no:cacheprovider -q

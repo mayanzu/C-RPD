@@ -10,5 +10,11 @@ venv/
 rerun/
 figures_out/
 _check_figs/
+sandbox_results/
 .vscode/
 .idea/
+
+results/pilot/
+
+paper/figures/
+paper/tables/

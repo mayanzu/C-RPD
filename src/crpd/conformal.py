@@ -131,9 +131,10 @@ class OnlineConformalCalibrator:
             margins = np.minimum(margins, self.max_margin)
         return np.maximum(margins, 0.0)
 
-    def predict_margin(self) -> float:
+    def predict_margin(self, q_vec: np.ndarray | None = None) -> float:
         """Return DtACI margin q_t (+ optional OCV buffer) before truth (mixture or Theorem 2 randomized draw)."""
-        q_vec = self._expert_margins()
+        if q_vec is None:
+            q_vec = self._expert_margins()
         if self.randomized and q_vec.size > 1:
             w = self.expert_weights / max(float(np.sum(self.expert_weights)), 1e-12)
             m_idx = int(self.rng.choice(q_vec.size, p=w))
@@ -164,7 +165,7 @@ class OnlineConformalCalibrator:
 
         # Pinball loss at upper quantile tau = 1 - alpha_target + Fixed-Share mixing (Gibbs & Candes, JMLR 2024)
         n_exp = self.gammas.size
-        if n_exp > 1:
+        if n_exp > 1 and self.sigma_share != 1.0:
             tau = 1.0 - self.alpha_target
             hist_max = float(max(self.residuals)) if self.residuals else 0.0
             scale = max(hist_max, self.init_margin, res, 1e-12)
@@ -220,7 +221,7 @@ class OnlineConformalCalibrator:
         errs = res_arr > (margins + 1e-12)
 
         n_exp = self.gammas.size
-        if n_exp > 1:
+        if n_exp > 1 and self.sigma_share != 1.0:
             tau = 1.0 - self.alpha_target
             hist_max = float(max(self.residuals)) if self.residuals else 0.0
             scale = max(hist_max, self.init_margin, float(np.max(res_arr)), 1e-12)
@@ -288,7 +289,7 @@ class DualChannelACI:
                 unclipped_alpha=True,
                 noise_buffer=cfg.ocv_noise_buffer_j,
                 randomized=cfg.randomized_selection,
-                seed=idx,
+                seed=cfg.selection_seed + idx,
             )
             for idx in range(n_trackers)
         ]
@@ -308,36 +309,59 @@ class DualChannelACI:
                 single_gamma=cfg.single_gamma,
                 unclipped_alpha=True,
                 randomized=cfg.randomized_selection,
-                seed=1000 + idx,
+                seed=cfg.selection_seed + 1000 + idx,
             )
             for idx in range(n_trackers)
         ]
+
+        self._version = 0
+        self._margin_cache = {}
+        self._expert_cache = None
+
+    def _invalidate(self):
+        self._version += 1
+        self._margin_cache.clear()
+        self._expert_cache = None
+
+    def _predict_pair(self, idx: int) -> tuple[float, float]:
+        key = (self._version, idx)
+        randomized = self.cfg.randomized_selection
+        if not randomized and key in self._margin_cache:
+            return self._margin_cache[key]
+        bq, rq = (None, None) if randomized or self.per_user else self._experts()
+        b = self.bat_calibrators[idx].predict_margin(bq)
+        r = self.rate_calibrators[idx].predict_margin(rq) if self.cfg.use_rate_channel else 0.0
+        pair = (b, max(1.0 - r, 0.05))
+        if not randomized:
+            self._margin_cache[key] = pair
+        return pair
 
     def get_margins(self, user_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return (battery_margin_j, rate_scale_factor) arrays aligned with user_ids."""
         uids = np.asarray(user_ids, dtype=int)
         if not self.per_user:
-            b_m = self.bat_calibrators[0].predict_margin()
-            r_eps = self.rate_calibrators[0].predict_margin() if self.cfg.use_rate_channel else 0.0
-            return (
-                np.full(uids.shape, b_m, dtype=np.float64),
-                np.full(uids.shape, max(1.0 - r_eps, 0.05), dtype=np.float64),
-            )
-        b_margins = np.array([self.bat_calibrators[u].predict_margin() for u in uids], dtype=np.float64)
-        if self.cfg.use_rate_channel:
-            r_eps = np.array([self.rate_calibrators[u].predict_margin() for u in uids], dtype=np.float64)
-        else:
-            r_eps = np.zeros(uids.shape, dtype=np.float64)
-        return b_margins, np.maximum(1.0 - r_eps, 0.05)
+            b, scale = self._predict_pair(0)
+            return np.full(uids.shape, b), np.full(uids.shape, scale)
+        pairs = np.array([self._predict_pair(int(u)) for u in uids.flat], dtype=float)
+        b, scale = pairs.reshape(-1, 2).T
+        return b.reshape(uids.shape), scale.reshape(uids.shape)
 
     def get_expert_margins(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return decision-time per-expert (battery_q_vec, rate_q_vec) for exact delayed updates."""
+        """Copy decision-time thresholds so delayed feedback cannot mutate the cache."""
+        b, r = self._experts()
+        return b.copy(), r.copy()
+
+    def _experts(self):
+        if self._expert_cache is not None:
+            return self._expert_cache
         b_q = self.bat_calibrators[0]._expert_margins().copy()
         r_q = (
             self.rate_calibrators[0]._expert_margins().copy()
             if self.cfg.use_rate_channel
             else np.zeros_like(self.rate_calibrators[0].gammas)
         )
+        if not self.cfg.randomized_selection:
+            self._expert_cache = (b_q, r_q)
         return b_q, r_q
 
     def update(
@@ -352,6 +376,7 @@ class DualChannelACI:
         rate_user_ids: np.ndarray | None = None,
     ) -> None:
         """Update calibrators from realized residuals after service (supporting separate B/R delays)."""
+        self._invalidate()
         uids = np.asarray(user_ids, dtype=int)
         r_uids = uids if rate_user_ids is None else np.asarray(rate_user_ids, dtype=int)
         b_res = np.asarray(battery_residuals_j, dtype=np.float64)
@@ -392,6 +417,7 @@ class DualChannelACI:
         """Causal lag-predictive OCV cushion scaling with delay horizon D and residual dispersion."""
         if not self.cfg.lag_adaptive_ocv or (delay_slots <= 0 and noise_std_j <= 0.0):
             return
+        self._invalidate()
         for cal in self.bat_calibrators:
             if cal.residuals:
                 arr = np.asarray(cal.residuals, dtype=np.float64)

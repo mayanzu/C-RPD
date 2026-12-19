@@ -1,4 +1,4 @@
-"""Matched E4 graph ablation. Run from the project root with --out results."""
+"""Matched E4 graph ablation. Use a new output directory for each run."""
 from pathlib import Path
 import argparse, json, sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -9,6 +9,8 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from experiments import run_suite as r
 from crpd.solver import uplink_rate
+from crpd.provenance import scenario
+
 
 def check(obs, actions, cfg, counts):
     for o,a in zip(obs,actions):
@@ -22,7 +24,7 @@ def check(obs, actions, cfg, counts):
         ul=np.divide(y,rate,out=np.zeros_like(y),where=rate>0)
         local=np.divide(cfg.cycles_per_bit*x,f,out=np.zeros_like(x),where=f>0)
         deadline=np.maximum(local,ul+cfg.cycles_per_bit*y/F)
-        debit=cfg.static_power_w*cfg.deadline_s+cfg.capacitance*cfg.cycles_per_bit*x*f*f+p*ul
+        debit=cfg.startup_energy_j+cfg.capacitance*cfg.cycles_per_bit*x*f*f+p*ul
         available=o.observed_battery_j[idx]-a.used_battery_margins_j
         assert np.all(np.isfinite(debit+deadline))
         assert np.all((p>=cfg.tx_power_min_w)&(p<=cfg.tx_power_max_w))
@@ -52,10 +54,8 @@ def job(j,identity,out):
             return a
     r.CRPDGNNController=Instrumented
     try:
-        sim=r.SimConfig(slots=300,arrival_source='shanghai_csv',topology_source='shanghai_csv',
-            drift_mode='step',rate_error_bound=.15,reuse_overlap=.65,trace_split='test',seed=400+j)
-        z=r.evaluate_policy('C-RPD-GNN-Fast',r.PhysicalConfig(static_power_w=.002),
-            r.ChannelConfig(model='3gpp_inf_dl'),sim,train_episodes=60,train_slots=300,
+        case = scenario(4, j)
+        z=r.evaluate_policy('C-RPD-GNN-Fast', **case, train_episodes=60,train_slots=300,
             fair_chassis=True,record_curve=True)
     finally:
         r.CRPDGNNController=saved
@@ -70,17 +70,19 @@ def job(j,identity,out):
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser()
-    ap.add_argument('--out',type=Path,default=ROOT/'results')
+    ap.add_argument('--out',type=Path,default=None)
     ap.add_argument('--workers',type=int,default=5)
     ap.add_argument('--detail',type=Path)
-    args=ap.parse_args()
+    from crpd.provenance import auxiliary
+    args, seeds, manifest, filename = auxiliary(ap, __file__, csv_path=False)
+    manifest.plan(filename, len(seeds) * 2, train_episodes=60, train_slots=300, identity=[False, True])
     rows=[]
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        fs=[pool.submit(job,j,mode,args.detail) for mode in [False,True] for j in range(10)]
+        fs=[pool.submit(job,j,mode,args.detail) for mode in [False,True] for j in seeds]
         for f in as_completed(fs):
             row=f.result()
             print(row,flush=True)
             rows.append(row)
     args.out.mkdir(exist_ok=True,parents=True)
     pd.DataFrame(rows).sort_values(['graph','seed']).to_csv(args.out/'e4_graph.csv',index=False)
-
+    manifest.finish()

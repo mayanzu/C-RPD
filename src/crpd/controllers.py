@@ -53,6 +53,7 @@ def solve_discrete_split_cell(
     optimize_tx_power: bool = True,
     dual_iters: int = 4,
     binary_only: bool = False,
+    input_payload_bits: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Select optimal discrete MobileNetV3 split point per active UE under exact b_feat & discrete DVFS."""
     n = bits.size
@@ -76,7 +77,7 @@ def solve_discrete_split_cell(
         if tx_power_w is not None
         else np.full(n, cfg.tx_power_min_w if optimize_tx_power else 0.5 * (cfg.tx_power_min_w + cfg.tx_power_max_w))
     )
-    e_stat = cfg.static_power_w * cfg.deadline_s
+    e_stat = cfg.startup_energy_j
     c_bit = max(cfg.cycles_per_bit, 1.0)
     t_dl = cfg.deadline_s
     dvfs_levels = np.sort(np.asarray(cfg.discrete_dvfs_hz, dtype=np.float64)) if cfg.discrete_dvfs_hz else None
@@ -94,6 +95,8 @@ def solve_discrete_split_cell(
             continue
         bits_i = float(bits[i])
         is_small_task = bits_i <= 1020.0
+        # Preserve the old bit-equivalent proxy only when no input size is supplied.
+        raw_bits = bits_i if input_payload_bits is None else float(input_payload_bits)
         sub_noise = max(cfg.noise_w * (bw[i] / max(cfg.bandwidth_hz, EPS)), 1e-24)
         h_gain = max(float(ch[i]) / sub_noise, 1e-18)
         rs_i = float(r_scales[i])
@@ -103,12 +106,12 @@ def solve_discrete_split_cell(
                 sp for sp in split_profile if (sp.edge_madds <= 1e-6 or sp.local_madds <= 1e-6)
             ]
             if not is_small_task:
-                cands.append(SplitPoint(99, "full_remote", 0.0, bits_i * c_bit * 14.0, bits_i, 0.674))
+                cands.append(SplitPoint(99, "full_remote", 0.0, bits_i * c_bit * 14.0, raw_bits, 0.674))
         else:
             cands = (
                 [split_profile[0]]
                 if is_small_task
-                else list(split_profile) + [SplitPoint(99, "full_remote", 0.0, bits_i * c_bit * 14.0, bits_i, 0.674)]
+                else list(split_profile) + [SplitPoint(99, "full_remote", 0.0, bits_i * c_bit * 14.0, raw_bits, 0.674)]
             )
 
         best_score = -np.inf
@@ -184,7 +187,7 @@ def solve_discrete_split_cell(
                     continue
 
                 bs_pen = cfg.edge_j_per_bit * edge_eq + (
-                    cfg.bs_power_w * max(tx_bits / r_wc - cfg.charge_window_s, 0.0) if tx_bits > 1e-9 else 0.0
+                    cfg.bs_power_w * max(min(tx_bits / r_wc, cfg.active_wpt_max_s) - cfg.charge_window_s, 0.0) if tx_bits > 1e-9 else 0.0
                 )
                 score = (
                     float(thru_weights[i]) * (sp.utility_acc * admit_eq / max(cfg.max_bits, 1.0))
@@ -216,7 +219,6 @@ def compute_gated_precharge(
     active_sel: np.ndarray,
     *,
     min_eh_power_w: float = 20e-6,
-    max_precharge_frac: float = 0.25,
 ) -> float:
     """EH-efficiency-gated WPT pre-charge waking the lowest-battery starved device."""
     n_q = obs.queued_user_ids.size
@@ -231,7 +233,7 @@ def compute_gated_precharge(
 
     # Target the exact waiting user chosen by causal WPT (argmin observed_battery)
     j_star = int(wait_idx[np.argmin(obs.observed_battery_j[wait_idx])])
-    e_stat = cfg.static_power_w * cfg.deadline_s
+    e_stat = cfg.startup_energy_j
     if b_usable[j_star] > e_stat + 6e-6:
         return 0.0
 
@@ -248,7 +250,7 @@ def compute_gated_precharge(
     wake_need_j = max((e_stat + float(b_margins[j_star]) + 4e-6) - float(obs.observed_battery_j[j_star]), 0.0)
     if wake_need_j <= 0.0:
         return 0.0
-    return float(np.clip(wake_need_j / p_dc, 0.0, max_precharge_frac * cfg.precharge_max_s))
+    return float(np.clip(wake_need_j / p_dc, 0.0, cfg.precharge_max_s))
 
 
 class CRPDOptController:
@@ -271,6 +273,8 @@ class CRPDOptController:
         noise_std_j: float = 0.0,
         discrete_split_model: str | None = None,
         binary_only: bool = False,
+        admission_guard_j: float = 0.0,
+        input_payload_bits: float | None = None,
     ) -> None:
         self.cfg = phys_cfg
         self.aci = DualChannelACI(num_users, aci_cfg, per_user=per_user_aci)
@@ -284,13 +288,17 @@ class CRPDOptController:
         self.noise_std_j = float(noise_std_j)
         self.split_profile = get_split_profile(discrete_split_model) if discrete_split_model else None
         self.binary_only = bool(binary_only)
+        self.admission_guard_j = float(admission_guard_j)
+        self.input_payload_bits = input_payload_bits
         self.last_per_bs_times_ms: list[float] = []
         self.last_central_ms: float = 0.0
 
     def act(self, observations: list[CellObservation]) -> list[CellDecision]:
         decisions: list[CellDecision] = []
         per_bs_ms: list[float] = []
+        t_start = time.perf_counter()
         b_q_exp, r_q_exp = self.aci.get_expert_margins()
+        self.last_central_ms = (time.perf_counter() - t_start) * 1000.0
         for obs in observations:
             t_bs0 = time.perf_counter()
             if obs.queued_user_ids.size == 0:
@@ -304,8 +312,8 @@ class CRPDOptController:
             # Tier 1 scheduling: filter usable-battery-eligible users, then select up to K_max by queue/AoI urgency
             b_margins, r_scales = self.aci.get_margins(obs.queued_user_ids)
             b_usable = np.maximum(obs.observed_battery_j - b_margins, 0.0)
-            e_stat = self.cfg.static_power_w * self.cfg.deadline_s
-            eligible_idx = np.flatnonzero(b_usable > e_stat + 1e-9)
+            e_stat = self.cfg.startup_energy_j
+            eligible_idx = np.flatnonzero(b_usable > e_stat + self.admission_guard_j + 1e-9)
             if eligible_idx.size == 0:
                 empty = np.zeros(0, dtype=np.float64)
                 tau_chg = (
@@ -345,6 +353,7 @@ class CRPDOptController:
                 x_out, y_out, f_out, bw_out, srv_out, p_out, tx_out, ee_mask = solve_discrete_split_cell(
                     self.cfg, self.split_profile, bits, est_j, ch, bm, rs, thru_weights, energy_weights,
                     optimize_tx_power=self.optimize_tx_power, dual_iters=4, binary_only=self.binary_only,
+                    input_payload_bits=self.input_payload_bits,
                 )
             else:
                 alloc = solve_cell_coupled(
@@ -357,7 +366,7 @@ class CRPDOptController:
                     weights=energy_weights,
                     throughput_weights=thru_weights,
                     rate_scale=rs,
-                    optimize_tx_power=self.optimize_tx_power,
+                    optimize_tx_power=self.optimize_tx_power, binary_only=self.binary_only,
                 )
                 x_out, y_out, f_out = alloc.local_bits, alloc.remote_bits, alloc.frequency_hz
                 bw_out, srv_out, p_out = alloc.bandwidth_hz, alloc.server_hz, alloc.tx_power_w
@@ -389,8 +398,8 @@ class CRPDOptController:
                 )
             )
             per_bs_ms.append((time.perf_counter() - t_bs0) * 1000.0)
-        self.last_per_bs_times_ms = per_bs_ms
-        self.last_central_ms = 0.0
+        self.last_per_bs_times_ms = self.last_phase_a_ms = per_bs_ms
+        self.last_phase_b_ms = [0.0] * len(per_bs_ms)
         return decisions
 
     def observe_feedback(self, feedback: dict[str, np.ndarray]) -> None:
@@ -443,7 +452,7 @@ class StaticRPDController:
     def act(self, observations: list[CellObservation]) -> list[CellDecision]:
         decisions: list[CellDecision] = []
         k_max = 1 if self.fifo_single_user else self.cfg.max_concurrent_users
-        e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+        e_stat = self.cfg.startup_energy_j
         use_fair = self.adaptive_precharge or self.optimize_tx_power
         for obs in observations:
             if obs.queued_user_ids.size == 0:
@@ -701,7 +710,7 @@ class WDROCantelliController:
 
     def act(self, observations: list[CellObservation]) -> list[CellDecision]:
         b_m, r_scale = self._current_margins()
-        e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+        e_stat = self.cfg.startup_energy_j
         decisions: list[CellDecision] = []
         for obs in observations:
             if obs.queued_user_ids.size == 0:
@@ -836,7 +845,7 @@ class EKFRPDController:
 
     def act(self, observations: list[CellObservation]) -> list[CellDecision]:
         r_scale = self._rate_scale()
-        e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+        e_stat = self.cfg.startup_energy_j
         decisions: list[CellDecision] = []
         for obs in observations:
             if obs.queued_user_ids.size == 0:
@@ -926,7 +935,7 @@ class ChannelAwareSplitController:
 
     def act(self, observations: list[CellObservation]) -> list[CellDecision]:
         decisions: list[CellDecision] = []
-        e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+        e_stat = self.cfg.startup_energy_j
         for obs in observations:
             if obs.queued_user_ids.size == 0:
                 empty = np.zeros(0, dtype=np.float64)

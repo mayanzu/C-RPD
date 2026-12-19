@@ -1,0 +1,6 @@
+layer_idx,name,local_madds,edge_madds,feature_bits,utility_acc
+0,early_exit_bneck2,10500000.0,0.0,0.0,0.562
+1,split_bneck4,21000000.0,35000000.0,3600.0,0.674
+2,split_bneck7,34000000.0,22000000.0,2400.0,0.674
+3,split_bneck9,45000000.0,11000000.0,1500.0,0.674
+4,full_local,56000000.0,0.0,0.0,0.674

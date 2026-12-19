@@ -69,6 +69,35 @@ class CrossCellGATPolicy(nn.Module):
         return self.head(torch.cat([node_feats, h], dim=-1))
 
 
+class NodePolicy(nn.Module):
+    """Same initialized linear maps and output head, without attention."""
+    def __init__(self, backbone):
+        super().__init__()
+        self.lin1, self.lin2 = backbone.gat1.lin, backbone.gat2.lin
+        self.head = backbone.head
+
+    def forward(self, x, adj=None):
+        h = F.elu(self.lin2(F.elu(self.lin1(x))))
+        return self.head(torch.cat([x, h], dim=-1))
+
+
+def neighbor_summary(x, cells, n_cells):
+    """One mean eight-feature vector per active cell to each active grid neighbor."""
+    active, idx = np.unique(cells, return_inverse=True)
+    if len(active) < 2:
+        return x, 0
+    width = int(np.ceil(np.sqrt(n_cells)))
+    y, z = active // width, active % width
+    neighbor = (np.abs(y[:, None]-y)+np.abs(z[:, None]-z)==1).astype(np.float32)
+    count = int(neighbor.sum())
+    if not count:
+        return x, 0
+    pool = (active[:, None]==cells).astype(np.float32)
+    pool /= pool.sum(axis=1,keepdims=True)
+    neighbor /= np.maximum(1.,neighbor.sum(axis=1,keepdims=True))
+    return x + .5*(neighbor @ (pool @ x))[idx], count*x.shape[1]*4
+
+
 class CRPDGNNController:
     """C-RPD-GNN controller with Dual-Channel ACI + Cross-Cell Residual GAT + SafeProjectionLayer."""
 
@@ -89,11 +118,17 @@ class CRPDGNNController:
         e_pen_w: float = 0.02,
         discrete_split_model: str | None = None,
         seed: int = 42,
+        structure: str = "full",
+        use_leak: bool = True,
     ) -> None:
         torch.manual_seed(seed)
         self.cfg = phys_cfg
         self.aci = DualChannelACI(num_users, aci_cfg, per_user=False)
-        self.policy = CrossCellGATPolicy(CROSS_CELL_FEAT_DIM, hidden_dim)
+        if structure not in ("mlp","self","intra","full","summary"):
+            raise ValueError(structure)
+        self.structure, self.use_leak = structure, use_leak
+        backbone = CrossCellGATPolicy(CROSS_CELL_FEAT_DIM, hidden_dim)
+        self.policy = NodePolicy(backbone) if structure in ("mlp","summary") else backbone
         self.safe_layer = SafeProjectionLayer(phys_cfg)
         self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=lr)
         self.theta_j = float(theta_j)
@@ -122,7 +157,7 @@ class CRPDGNNController:
     def _build_cell_features(
         self, obs: CellObservation, sel: np.ndarray, b_usable: np.ndarray, r_scales: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        if obs.cross_cell_ul_gains is not None and obs.cross_cell_ul_gains.shape[0] == obs.queued_user_ids.size:
+        if self.use_leak and obs.cross_cell_ul_gains is not None and obs.cross_cell_ul_gains.shape[0] == obs.queued_user_ids.size:
             gains_sel = obs.cross_cell_ul_gains[sel]
             h_self = np.maximum(gains_sel[:, obs.cell_id], 1e-18)
             h_other = np.maximum(np.sum(gains_sel, axis=1) - gains_sel[:, obs.cell_id], 0.0)
@@ -143,7 +178,7 @@ class CRPDGNNController:
         return feats, interf_leak.astype(np.float32)
 
     def act(self, observations: list[CellObservation], *, deterministic: bool = True) -> list[CellDecision]:
-        e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+        e_stat = self.cfg.startup_energy_j
         n_cells = len(observations)
         cell_meta: list[dict | None] = [None] * n_cells
         decisions: list[CellDecision | None] = [None] * n_cells
@@ -151,7 +186,11 @@ class CRPDGNNController:
         joint_feats: list[np.ndarray] = []
         joint_cells: list[int] = []
         joint_h_vec: list[np.ndarray] = []
-        per_bs_phase_a_ms: list[float] = [0.0] * n_cells
+        self.last_summary_bytes = 0
+        self.last_cross_edges = 0
+        self.last_phase_a_ms = per_bs_phase_a_ms = [0.0] * n_cells
+        self.last_phase_b_ms = [0.0] * n_cells
+        self.last_backhaul_bytes = 0
 
         # Step A: Local ACI admission, gated pre-charge, and prior per cell (parallelizable per BS)
         for c_idx, obs in enumerate(observations):
@@ -261,25 +300,30 @@ class CRPDGNNController:
         t_gat0 = time.perf_counter()
         use_cached_sf = deterministic and (self.superframe_interval > 1) and ((self._sf_step % self.superframe_interval) != 0)
         if not use_cached_sf:
-            feats_all = torch.tensor(np.concatenate(joint_feats, axis=0), dtype=torch.float32)
+            features = np.concatenate(joint_feats, axis=0)
+            if self.structure == "summary":
+                features, self.last_summary_bytes = neighbor_summary(features, np.asarray(joint_cells), n_cells)
+            feats_all = torch.from_numpy(features)
             h_mat = np.concatenate(joint_h_vec, axis=0)
             cell_arr = np.asarray(joint_cells, dtype=int)
             m_nodes = cell_arr.size
-            adj_np = (cell_arr[:, None] == cell_arr[None, :]).astype(np.float32)
-            if m_nodes > 0 and h_mat.shape[1] == n_cells:
-                h_self_all = np.maximum(h_mat[np.arange(m_nodes), cell_arr], 1e-18)
-                h_cross = h_mat[:, cell_arr]  # h_{i -> cell(j)}
-                strong_cross = (h_cross >= 0.03 * h_self_all[None, :])
-                adj_np = np.maximum(adj_np, strong_cross.astype(np.float32))
-                adj_np = np.maximum(adj_np, adj_np.T)
-            adj_all = torch.tensor(adj_np, dtype=torch.float32)
+            adj_all = None
+            if self.structure in ("self", "intra", "full"):
+                local = cell_arr[:, None] == cell_arr[None, :]
+                adj = np.eye(m_nodes,dtype=bool) if self.structure == "self" else local
+                if self.structure == "full" and h_mat.shape[1] == n_cells:
+                    own = np.maximum(h_mat[np.arange(m_nodes), cell_arr], 1e-18)
+                    cross = h_mat[:, cell_arr] >= 0.03 * own[None, :]
+                    adj = local | cross | cross.T
+                    self.last_cross_edges = int(np.count_nonzero(adj & ~local))
+                adj_all = torch.from_numpy(adj.astype(np.float32))
         else:
             cell_arr = np.asarray(joint_cells, dtype=int)
             m_nodes = cell_arr.size
             h_mat = np.zeros((m_nodes, n_cells), dtype=np.float64)
 
         with torch.set_grad_enabled(not deterministic):
-            t_fwd0 = time.perf_counter()
+            self.last_gat_ms = 0.0
             if self.zero_residual:
                 delta_all = torch.zeros((m_nodes, 4), dtype=torch.float32)
             elif use_cached_sf:
@@ -287,7 +331,9 @@ class CRPDGNNController:
                 cached_arr = np.vstack([self._cached_deltas.get(int(u), np.zeros(4, dtype=np.float32)) for u in all_uids])
                 delta_all = torch.tensor(cached_arr, dtype=torch.float32)
             else:
+                t_fwd0 = time.perf_counter()
                 delta_all = self.policy(feats_all, adj_all)
+                self.last_gat_ms = (time.perf_counter() - t_fwd0) * 1000.0
                 if deterministic and self.superframe_interval > 1:
                     d_np = delta_all.detach().cpu().numpy()
                     all_uids = np.concatenate([m["uids"] for m in cell_meta if m is not None])
@@ -295,10 +341,10 @@ class CRPDGNNController:
                         self._cached_deltas[int(u_id)] = d_vec.copy()
             t_gat1 = time.perf_counter()
             central_phase_b_ms = (t_gat1 - t_gat0) * 1000.0
-            self.last_gat_ms = 0.0 if (self.zero_residual or use_cached_sf) else (t_gat1 - t_fwd0) * 1000.0
-            self.last_central_ms = 0.0 if self.zero_residual else central_phase_b_ms
+            self.last_central_ms = central_phase_b_ms
             # Centralized Xn/backhaul payload per refresh: 8 float32 features + up to 4 neighbor gains + 4 float32 output deltas per active UE (~64 B/UE)
-            self.last_backhaul_bytes = 0 if (self.zero_residual or use_cached_sf) else int(m_nodes * 64)
+            self.last_backhaul_bytes = 0 if (self.zero_residual or use_cached_sf) else (
+                int(m_nodes * 64) if self.structure == "full" else self.last_summary_bytes)
             self._sf_step += 1
             step_x, step_y, step_f, step_p, step_bw, step_leak, step_ch, step_rs, step_tw, step_lw = [], [], [], [], [], [], [], [], [], []
             t_proj0 = time.perf_counter()
@@ -418,9 +464,9 @@ class CRPDGNNController:
                     tx_remote_bits=tx_out,
                     early_exit_mask=ee_mask,
                 )
-                per_bs_phase_a_ms[c_idx] += (time.perf_counter() - t_c_proj0) * 1000.0
+                self.last_phase_b_ms[c_idx] = (time.perf_counter() - t_c_proj0) * 1000.0
             self.last_local_proj_ms = (time.perf_counter() - t_proj0) * 1000.0
-            self.last_per_bs_times_ms = per_bs_phase_a_ms
+            self.last_per_bs_times_ms = [a + b for a, b in zip(per_bs_phase_a_ms, self.last_phase_b_ms)]
 
             if (not deterministic) and step_x:
                 diff_cells = (cell_arr[:, None] != cell_arr[None, :]).astype(np.float32)
@@ -975,7 +1021,7 @@ class UnshieldedGATMAPPOController(_BasePPOLagrangian):
             srv = cpu_shares * self.cfg.server_hz
             tx_w = np.full(n, 0.5 * (self.cfg.tx_power_min_w + self.cfg.tx_power_max_w))
             if self.nominal_clip:
-                e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+                e_stat = self.cfg.startup_energy_j
                 c_bit = max(self.cfg.cycles_per_bit, 1.0)
                 t_dl = self.cfg.deadline_s
                 r_nom = np.maximum(
@@ -1069,7 +1115,7 @@ class ShieldedGATMAPPOController(_BasePPOLagrangian):
         super().observe_feedback(feedback)
 
     def act(self, observations: list[CellObservation], *, deterministic: bool = True) -> list[CellDecision]:
-        e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+        e_stat = self.cfg.startup_energy_j
         n_cells = len(observations)
         decisions: list[CellDecision | None] = [None] * n_cells
         cell_meta: list[dict | None] = [None] * n_cells
@@ -1186,6 +1232,8 @@ class ShieldedGATMAPPOController(_BasePPOLagrangian):
                 vr = float(self.critic_r(pooled).item())
                 vc = float(self.critic_c(pooled).item())
                 pending.append({"feat": feat_all, "adj": adj_all, "z": z_all.detach(), "old_lp": old_lp.detach(), "v_r": vr, "v_c": vc})
+                if hasattr(self, "critic_d"):
+                    pending[-1]["v_d"] = float(self.critic_d(pooled).item())
             z_np_all = z_all.numpy()
 
         for c_idx, meta in enumerate(cell_meta):
@@ -1275,7 +1323,7 @@ class LyDROOController:
 
     def act(self, observations: list[CellObservation], *, deterministic: bool = False) -> list[CellDecision]:
         decisions: list[CellDecision] = []
-        e_stat = self.cfg.static_power_w * self.cfg.deadline_s
+        e_stat = self.cfg.startup_energy_j
         for obs in observations:
             if obs.queued_user_ids.size == 0:
                 empty = np.zeros(0, dtype=np.float64)

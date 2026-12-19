@@ -95,7 +95,11 @@ def _bin_events_to_matrix(
     """Slice a contiguous real-time window preserving burstiness and bin into (slots, num_users)."""
     events.sort(key=lambda x: x[0])
     n_tot = len(events)
-    if trace_split == "train":
+    if trace_split == "wave2a_alibaba_dev":
+        if n_tot != 7439:
+            raise ValueError("Unexpected Alibaba population")
+        events = events[3119:5279]
+    elif trace_split == "train":
         events = events[: max(int(0.6 * n_tot), 1)]
     elif trace_split == "val":
         events = events[int(0.6 * n_tot) : max(int(0.8 * n_tot), int(0.6 * n_tot) + 1)]

@@ -482,8 +482,8 @@ def build_fig1_architecture() -> None:
     )
     ax.text(
         397, 204.8,
-        r"Deadline: $\max\{\chi x/f,\, y/\hat{R}_k^{\mathrm{wc}} + \chi y/F\} \leq T$ (zero calib. viol.)",
-        fontsize=6.0, color=EMERALD, fontweight="bold", ha="center", va="center", zorder=5,
+        r"Deadline: $\max\{\chi x/f,\, y/\hat{R}_k^{\mathrm{wc}} + \chi y/F\} \leq T$ (feasible on calibrated set)",
+        fontsize=5.45, color=EMERALD, fontweight="bold", ha="center", va="center", zorder=5,
     )
 
     # =========================================================================
@@ -654,8 +654,8 @@ def build_fig2_e1_e2() -> None:
 # Figure 3: Slot-by-Slot DtACI Tracking Dynamics Under Step Drift
 # ---------------------------------------------------------------------------
 def build_fig3_dtaci_dynamics() -> None:
-    phys = PhysicalConfig(static_power_w=0.002)
-    chan = ChannelConfig(model="3gpp_inf_sl")
+    phys = PhysicalConfig()
+    chan = ChannelConfig(model="3gpp_inf_sl", legacy_inf_clutter=True)
     sim = SimConfig(
         cells=4, users=40, slots=300, arrival_rate=0.08,
         drift_mode="step", rate_error_bound=0.15, seed=7,

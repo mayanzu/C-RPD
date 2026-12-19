@@ -11,15 +11,13 @@ from crpd.env import MultiCellWPTMECEnv
 from crpd.controllers import CRPDOptController
 from crpd import traces
 
+from crpd.provenance import scenario
+
 
 def check(suite, i):
     split = suite == 3
-    cfg = PhysicalConfig(static_power_w=.002, discrete_dvfs_hz=(375e6,750e6,1.125e9,1.5e9) if split else None)
-    ch = ChannelConfig(model="3gpp_inf_sl" if split else "3gpp_inf_dl")
-    sim = (SimConfig(slots=300,workload_mode="split_inference",arrival_source="alibaba_csv",
-                     topology_source="eua_csv",seed=300+i) if split else
-           SimConfig(slots=300,arrival_source="shanghai_csv",topology_source="shanghai_csv",
-                     drift_mode="step",rate_error_bound=.15,reuse_overlap=.65,trace_split="test",seed=400+i))
+    case = scenario(suite, i)
+    cfg, ch, sim = case["phys"], case["chan"], case["sim"]
     original = traces._bin_events_to_matrix
     windows = []
     def track(events, num_users, slots, arrival_rate, gen, *, trace_split="all"):
@@ -68,15 +66,18 @@ def check(suite, i):
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path,default=ROOT/"results"/"trace_audit.csv")
-    path=parser.parse_args().out
+    parser.add_argument("--out", type=Path,default=None)
+    from crpd.provenance import auxiliary
+    args, seeds, manifest, filename = auxiliary(parser, __file__, csv_path=True)
+    manifest.plan(filename, len(seeds) * 2)
+    path=args.out
     rows=[]
     for suite in (4,3):
-        for i in range(10):
+        for i in seeds:
             rows.append(check(suite,i))
             print(suite,i,rows[-1]['overlap'],rows[-1]['eval_binned'],flush=True)
     with path.open('w',encoding='utf-8',newline='') as fd:
         writer=csv.DictWriter(fd,fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-
+    manifest.finish()

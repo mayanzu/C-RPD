@@ -12,13 +12,13 @@ from experiments.run_suite import (PhysicalConfig,SimConfig,ChannelConfig,MultiC
                                     evaluate_policy,torch)
 from crpd import traces
 
+from crpd.provenance import scenario
+
 
 def run(seed):
     torch.set_num_threads(1)
-    cfg=PhysicalConfig(static_power_w=.002,discrete_dvfs_hz=(375e6,750e6,1.125e9,1.5e9))
-    chan=ChannelConfig(model="3gpp_inf_sl")
-    sim=SimConfig(slots=300,workload_mode="split_inference",arrival_source="alibaba_csv",
-                  topology_source="eua_csv",seed=300+seed)
+    case = scenario(3, seed)
+    cfg, chan, sim = case["phys"], case["chan"], case["sim"]
     bin_fn=traces._bin_events_to_matrix
     test=[]
     starts=[]
@@ -90,9 +90,13 @@ def cached(seed,folder):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--workers",type=int,default=4)
-    parser.add_argument("--out",type=Path,default=ROOT/"results"/"e3_disjoint.csv")
+    parser.add_argument("--out",type=Path,default=None)
     parser.add_argument("--checkpoint",action='store_true',help='Enable resume in .e3_cache next to the output CSV')
-    args=parser.parse_args()
+    from crpd.provenance import auxiliary
+    args, seeds, manifest, filename = auxiliary(parser, __file__, csv_path=True)
+    manifest.data["config"]["e3_disjoint"] = dict(episodes=20, train_events=1080,
+        evaluation_events=2160, source_count=7439)
+    manifest.plan(filename, len(seeds) * 1)
     folder=args.out.parent/'.e3_cache'
     if args.checkpoint or folder.is_dir():
         folder=folder/fingerprint()
@@ -101,6 +105,7 @@ if __name__=="__main__":
     else:
         folder=None
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures=[pool.submit(cached,s,folder) for s in range(10)]
+        futures=[pool.submit(cached,s,folder) for s in seeds]
         rows=[f.result() for f in as_completed(futures)]
     pd.DataFrame(rows).sort_values("seed").to_csv(args.out,index=False)
+    manifest.finish()

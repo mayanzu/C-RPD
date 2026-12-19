@@ -9,11 +9,13 @@ from crpd.config import SimConfig, PhysicalConfig, ACIConfig, ChannelConfig
 from crpd.env import MultiCellWPTMECEnv
 from crpd.controllers import CRPDOptController
 
+from crpd.provenance import scenario
+
 
 def replay(seed):
-    cfg = PhysicalConfig(static_power_w=0.002)
-    sim = SimConfig(slots=1000, arrival_rate=0.025, drift_mode="step", rate_error_bound=.15, seed=200+seed)
-    env = MultiCellWPTMECEnv(cfg, ChannelConfig(model="3gpp_inf_sl"), sim)
+    case = scenario(2, seed)
+    cfg, sim = case["phys"], case["sim"]
+    env = MultiCellWPTMECEnv(cfg, case["chan"], sim)
     ctrl = CRPDOptController(cfg, ACIConfig(), sim.users)
     obs = env.reset()
     experts = [ctrl.aci.bat_calibrators[0], ctrl.aci.rate_calibrators[0]]
@@ -28,11 +30,11 @@ def replay(seed):
             ids = [u for u in env.cell_users[cell] if env.user_queues[u] and u not in action.user_ids]
             targets.append(min(ids, key=lambda u: env.observed_battery[u]) if ids else -1)
             radios.extend(u for u,y in zip(action.user_ids,action.remote_bits)
-                          if y > 1e-9 and b[u] > cfg.static_power_w*cfg.deadline_s)
+                          if y > 1e-9 and b[u] > cfg.startup_energy_j)
         obs, fb, done = env.step(actions)
         assert np.array_equal(env.wpt_targets, targets)
-        assert (env.last_rf_active_s <= .002+1e-14).all()
-        assert (env.last_rf_total_s <= .007+1e-14).all()
+        assert (env.last_rf_active_s <= cfg.active_wpt_max_s+1e-14).all()
+        assert (env.last_rf_total_s <= cfg.total_wpt_max_s+1e-14).all()
         valid = np.isfinite(fb["rate_overestimates"])
         assert np.array_equal(fb["rate_user_ids"][valid], radios)
         gain = sum(env.battery[u]-b[u] for u in targets if u >= 0)
@@ -85,14 +87,16 @@ def replay(seed):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=ROOT/"results"/"calibration_audit.csv")
-    args = parser.parse_args()
+    parser.add_argument("--out", type=Path, default=None)
+    from crpd.provenance import auxiliary
+    args, seeds, manifest, filename = auxiliary(parser, __file__, csv_path=True)
+    manifest.plan(filename, len(seeds) * 2)
     records = []
-    for s in range(10):
+    for s in seeds:
         records.extend(replay(s))
         print("Verified E2 seed",s,flush=True)
     with args.out.open("w", newline="",encoding="utf-8") as fd:
         writer = csv.DictWriter(fd,fieldnames=list(records[0]))
         writer.writeheader()
         writer.writerows(records)
-
+    manifest.finish()

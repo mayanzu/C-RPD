@@ -91,6 +91,18 @@ class MultiCellWPTMECEnv:
             return base * (1.0 + 2.5 * max(0.0, np.sin(phase)))
         raise ValueError(f"Unknown drift_mode: {self.sim_cfg.drift_mode}")
 
+    def current_rate_error_bound(self):
+        scfg = self.sim_cfg
+        if scfg.drift_mode == "step" and self.tick >= scfg.slots // 3:
+            return min(0.45, 2.0 * scfg.rate_error_bound)
+        if scfg.drift_mode == "sinusoidal":
+            phase = 2.0 * np.pi * self.tick / max(scfg.slots, 1)
+            return min(0.45, scfg.rate_error_bound * (1.0 + max(0.0, np.sin(phase))))
+        return scfg.rate_error_bound
+
+    topology_loader = staticmethod(load_topology)
+    arrivals_loader = staticmethod(load_arrival_trace)
+
     def reset(self) -> list[CellObservation]:
         cfg = self.phys_cfg
         scfg = self.sim_cfg
@@ -99,7 +111,7 @@ class MultiCellWPTMECEnv:
         self.rate_rng = np.random.default_rng(scfg.seed + 900_000)
         self.ocv_noise_rng = np.random.default_rng(scfg.seed + 300_003)
 
-        self.bs_pos, self.ue_pos, self.distances = load_topology(
+        self.bs_pos, self.ue_pos, self.distances = self.topology_loader(
             scfg.topology_source,
             scfg.cells,
             scfg.users,
@@ -115,7 +127,7 @@ class MultiCellWPTMECEnv:
         self.channel_model = CorrelatedChannelModel(
             cfg, self.chan_cfg, self.distances, rng=scfg.seed + 700_000
         )
-        self.arrivals = load_arrival_trace(
+        self.arrivals = self.arrivals_loader(
             scfg.arrival_source,
             scfg.users,
             scfg.slots,
@@ -221,28 +233,24 @@ class MultiCellWPTMECEnv:
 
         # Unbiased neighbor-load interference estimate observable to each BS using noisy CSI & observed battery reports
         reuse_overlap = float(scfg.reuse_overlap)
-        e_stat = cfg.static_power_w * cfg.deadline_s
+        e_stat = cfg.startup_energy_j
         approx_interference = np.zeros(scfg.users, dtype=np.float64)
         if scfg.cochannel_interference and scfg.cells > 1:
+            # The same viable set and mean power apply at every receiving BS.
+            # Preserve summation order, including NumPy's per-column mean.
+            est = np.zeros(scfg.cells)
+            for other_c, ou in enumerate(self.cell_users):
+                queued = ou[[len(self.user_queues[int(u)]) > 0 for u in ou]]
+                viable = queued[self.observed_battery[queued] > e_stat]
+                if not viable.size:
+                    continue
+                duty = min(1.0, float(viable.size) / max(float(cfg.max_concurrent_users), 1.0)) * 0.65
+                factor = reuse_overlap * duty * float(np.mean(self.tx_power[viable]))
+                gains = self.observed_h_ul[viable].T.copy().mean(axis=1)
+                gains[other_c] = 0.
+                est += factor * gains
             for c in range(scfg.cells):
-                est_c = 0.0
-                for other_c in range(scfg.cells):
-                    if other_c == c:
-                        continue
-                    ou = self.cell_users[other_c]
-                    if ou.size == 0:
-                        continue
-                    queued_ou = ou[[len(self.user_queues[int(u)]) > 0 for u in ou]]
-                    if queued_ou.size == 0:
-                        continue
-                    viable_ou = queued_ou[self.observed_battery[queued_ou] > e_stat]
-                    if viable_ou.size == 0:
-                        continue
-                    duty = min(1.0, float(viable_ou.size) / max(float(cfg.max_concurrent_users), 1.0)) * 0.65
-                    est_tx_c = float(np.mean(self.tx_power[viable_ou]))
-                    est_h_c = float(np.mean(self.observed_h_ul[viable_ou, c]))
-                    est_c += reuse_overlap * duty * est_tx_c * est_h_c
-                approx_interference[self.cell_users[c]] = est_c
+                approx_interference[self.cell_users[c]] = est[c]
 
         eff_ch_est = np.zeros(scfg.users, dtype=np.float64)
         for c in range(scfg.cells):
@@ -251,12 +259,7 @@ class MultiCellWPTMECEnv:
 
         if scfg.rate_error_bound > 0.0:
             r_nom = uplink_rate(cfg.bandwidth_hz, self.tx_power, eff_ch_est, cfg.noise_w)
-            r_err_bound = scfg.rate_error_bound
-            if scfg.drift_mode == "step" and self.tick >= (scfg.slots // 3):
-                r_err_bound = min(0.45, 2.0 * scfg.rate_error_bound)
-            elif scfg.drift_mode == "sinusoidal":
-                phase = 2.0 * np.pi * self.tick / max(scfg.slots, 1)
-                r_err_bound = min(0.45, scfg.rate_error_bound * (1.0 + 1.0 * max(0.0, np.sin(phase))))
+            r_err_bound = self.current_rate_error_bound()
             r_err = self.rate_rng.uniform(-r_err_bound, r_err_bound, scfg.users)
             r_obs = np.maximum(r_nom * (1.0 + r_err), 1.0)
             self.observed_channel = (2.0 ** (r_obs / cfg.bandwidth_hz) - 1.0) * cfg.noise_w / np.maximum(self.tx_power, EPS)
@@ -305,7 +308,7 @@ class MultiCellWPTMECEnv:
         active_pairs: list[tuple[int, int, float]] = []
         # Freeze WPT targets before any queue departure. A static-energy failure
         # counts as an attempt, but cannot energize the radio or reveal its rate.
-        static_j = cfg.static_power_w * cfg.deadline_s
+        static_j = cfg.startup_energy_j
         self.wpt_targets.fill(-1)
         for c, dec in enumerate(decisions):
             selected = set(dec.user_ids)
@@ -344,7 +347,7 @@ class MultiCellWPTMECEnv:
         for c, dec in enumerate(decisions):
             uids = np.asarray(dec.user_ids, dtype=int)
             j_star = self.wpt_targets[c]
-            tau_chg = min(max(float(dec.precharge_s), 0.0), 0.25 * cfg.precharge_max_s) if j_star >= 0 else 0.0
+            tau_chg = min(max(float(dec.precharge_s), 0.0), cfg.precharge_max_s) if j_star >= 0 else 0.0
             service_window = cfg.frame_s - tau_chg
             if service_window <= 0:
                 raise ValueError("Precharge leaves no service window")
@@ -400,7 +403,7 @@ class MultiCellWPTMECEnv:
 
                     e_loc = cfg.capacitance * cfg.cycles_per_bit * x_plan * (f_plan**2)
                     e_rem = (p_u / max(r_true, 1.0)) * tx_u
-                    e_stat = cfg.static_power_w * cfg.deadline_s
+                    e_stat = cfg.startup_energy_j
                     planned_energy = e_loc + e_rem + e_stat
 
                     b_before = self.battery[u]
@@ -509,7 +512,7 @@ class MultiCellWPTMECEnv:
                         rq_row = dec.used_rate_expert_margins[idx] if dec.used_rate_expert_margins.ndim == 2 else dec.used_rate_expert_margins
                         fb_used_rq.append(np.asarray(rq_row, dtype=np.float64))
 
-            active_rf_s = min(cfg.deadline_s, max(cfg.charge_window_s, max_upload_s))
+            active_rf_s = min(cfg.active_wpt_max_s, max(cfg.charge_window_s, max_upload_s))
             self.last_rf_active_s[c] = active_rf_s
             self.last_rf_total_s[c] = tau_chg + active_rf_s
             self.max_rf_active_s = max(self.max_rf_active_s, active_rf_s)
